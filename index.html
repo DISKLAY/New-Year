@@ -262,7 +262,11 @@ function translateError(e){
            no_gift_available:'Таких подарков больше нет',
            handout_not_found:'Запись не найдена',
            inconsistent_state:'Данные разошлись — обратитесь к диспетчеру',
-           invalid_input:'Некорректные данные'})[e] || e;
+           invalid_input:'Некорректные данные',
+           gift_not_found:'Подарок не найден',
+           not_available:'Нет доступных экземпляров (все выданы?)',
+           all_written_off:'Все уже списаны',
+           not_written_off:'Этот подарок не в списании'})[e] || e;
 }
 async function rpc(name, params){
   const { data, error } = await sb.rpc(name, params);
@@ -515,39 +519,85 @@ function renderLyudi(){
 function podarkiTypes(){
   const map = new Map();
   for (const g of gifts){
-    if (!map.has(g.name)) map.set(g.name,{name:g.name,total:0,avail:0,given:[],slot:null});
+    if (!map.has(g.name)) map.set(g.name,{name:g.name,total:0,avail:0,given:[],off:[],slot:null});
     const t = map.get(g.name); t.total++;
     if (t.slot===null && g.slot_number) t.slot = g.slot_number;
-    if (g.status==='available') t.avail++; else {
+    if (g.status==='available') t.avail++;
+    else if (g.status==='written_off') t.off.push(g.id);
+    else {
       const h = handouts.find(x=>x.gift_id===g.id);
       t.given.push(h ? `${h.person_name} · ${fmt(h.created_at)}` : '—');
     }
   }
   return [...map.values()].sort((a,b)=> (b.avail>0?0:1)-(a.avail>0?0:1) || a.name.localeCompare(b.name,'ru'));
 }
+/* Активное списание подарка: последнее событие writeoff/restore (история — DESC) */
+function writeoffOf(giftId){
+  for (const ev of history){
+    if (ev.gift_id === giftId && (ev.event==='writeoff' || ev.event==='restore'))
+      return ev.event==='writeoff' ? ev : null;
+  }
+  return null;
+}
+/* Списание: сломался / потерялся. Подарок уходит из наличия, событие — в лог. */
+async function writeOffFlow(name){
+  if (giving) return;
+  const reason = prompt('Причина списания (сломался, потерян…):');
+  if (reason === null) return;
+  if (!confirm(`Списать «${name}»?\nПодарок исчезнет из наличия, запись попадёт в лог.`)) return;
+  try{
+    const r = await rpc('write_off_gift', {p_gift_name: name, p_reason: reason, p_operator: operatorName()});
+    if (!r.ok) throw new Error(translateError(r.error));
+    toast(`Списано: ${name}`);
+  }catch(e){ console.error(e); toast('Ошибка: '+(e.message||e)); }
+  await loadAll();
+}
+/* Возврат из списания в наличие */
+async function restoreFlow(giftId){
+  if (giving) return;
+  if (!confirm('Вернуть подарок в наличие?')) return;
+  try{
+    const r = await rpc('restore_gift', {p_gift_id: giftId, p_operator: operatorName()});
+    if (!r.ok) throw new Error(translateError(r.error));
+    toast(`Возвращён: ${r.gift_name||''}`);
+  }catch(e){ console.error(e); toast('Ошибка: '+(e.message||e)); }
+  await loadAll();
+}
 function podarkiListHTML(types){
   let html = `<div class="list">`;
   for (const t of types){
     const val = isValuable(t.name);
-    html += `<div class="row"><div class="name">${esc(t.name)}${val?' <span class="badge" style="background:#fdf2e0;color:#8a5a12">⚠️ ЦЕННЫЙ</span>':''}<div class="sub">осталось ${t.avail} из ${t.total}${t.slot?` · слот №${esc(t.slot)}`:''}</div></div>`+
-            (t.avail>0?`<span class="badge b-no">${t.avail}</span>`:`<span class="badge b-given">нет</span>`)+`</div>`;
+    const offNote = t.off.length ? ` · <b style="color:var(--warn)">списано ${t.off.length}</b>` : '';
+    html += `<div class="row"><div class="name">${esc(t.name)}${val?' <span class="badge" style="background:#fdf2e0;color:#8a5a12">⚠️ ЦЕННЫЙ</span>':''}<div class="sub">осталось ${t.avail} из ${t.total}${t.slot?` · слот №${esc(t.slot)}`:''}${offNote}</div></div>`+
+            (t.avail>0?`<span class="badge b-no">${t.avail}</span>`:`<span class="badge b-given">нет</span>`)+
+            (t.avail>0?`<button class="btn ghost" data-writeoff="${esc(t.name)}" style="width:auto;padding:6px 12px;font-size:13px;margin-left:6px">списать</button>`:'')+`</div>`;
     for (const who of t.given) html += `<div class="row" style="padding-left:28px;box-shadow:none;background:#fafbfc"><div class="name struck" style="font-weight:500;font-size:15px">${esc(who)}</div></div>`;
+    for (const id of t.off){
+      const wo = writeoffOf(id);
+      html += `<div class="row" style="padding-left:28px;box-shadow:none;background:#fbf3e6"><div class="name struck" style="font-weight:500;font-size:15px">списан${wo?`: ${esc(wo.reason||'без причины')} · ${fmt(wo.created_at)} · ${esc(wo.operator||'—')}`:''}</div>`+
+              `<button class="btn ghost" data-restore="${id}" style="width:auto;padding:6px 12px;font-size:13px">вернуть</button></div>`;
+    }
   }
   html += `</div>`;
   return html;
+}
+function wireGiftActions(root){
+  (root||document).querySelectorAll('[data-writeoff]').forEach(b=>b.onclick=()=>writeOffFlow(b.dataset.writeoff));
+  (root||document).querySelectorAll('[data-restore]').forEach(b=>b.onclick=()=>restoreFlow(+b.dataset.restore));
 }
 function filterPodarki(){ return podarkiTypes().filter(t => giftHit(t, podarkiQ)); }
 function renderPodarki(){
   $('#view').innerHTML =
     `<div class="search"><input id="pq" value="${esc(podarkiQ)}" placeholder="Поиск по подаркам (название или слот №)…" autocomplete="off" enterkeyhint="search"></div>` +
-    `<div class="hint">Подарки с привязкой к человеку (вычеркнутые — выданы)</div>` +
+    `<div class="hint">Вычеркнутые — выданы; «списан» — сломался/потерян (кнопка «вернуть» возвращает в наличие)</div>` +
     `<div id="plist">${podarkiListHTML(filterPodarki())}</div>`;
+  wireGiftActions($('#plist'));
   const inp = $('#pq');
   if (inp) inp.oninput = e => {
     // обновляем только список, инпут не пересоздаём
     podarkiQ = e.target.value;
     const list = $('#plist');
-    if (list) list.innerHTML = podarkiListHTML(filterPodarki());
+    if (list){ list.innerHTML = podarkiListHTML(filterPodarki()); wireGiftActions(list); }
   };
 }
 
@@ -562,7 +612,8 @@ function logGroups(){
     if (!g){ g = {key, handout_id: ev.handout_id, give:null, cancel:null, events:[]}; map.set(key,g); }
     g.events.push(ev);
     if (ev.event === 'cancel') g.cancel = ev;
-    else if (!g.give) g.give = ev;
+    else if (ev.event === 'give') g.give = ev;
+    // writeoff/restore остаются только в events[] (не мешают парам give/cancel)
   }
   const groups = [...map.values()];
   for (const g of groups){
@@ -575,39 +626,57 @@ function logVisibleGroups(){
   return logGroups().filter(g=>{
     if (logFilter==='give' && !g.give) return false;
     if (logFilter==='cancel' && !g.cancel) return false;
+    if (logFilter==='writeoff' && !g.events.some(e=>e.event==='writeoff'||e.event==='restore')) return false;
     if (q){
-      const hay = g.events.map(e=>[e.person_name,e.gift_name,e.operator,e.cancelled_by].filter(Boolean).join(' ')).join(' ').toLowerCase();
+      const hay = g.events.map(e=>[e.person_name,e.gift_name,e.operator,e.cancelled_by,e.reason].filter(Boolean).join(' ')).join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 }
 function logListHTML(){
-  if (!history.length) return `<div class="empty">Пока нет записей.<br>Выдачи и отмены появятся здесь сразу после действия.</div>`;
+  if (!history.length) return `<div class="empty">Пока нет записей.<br>Выдачи, отмены и списания появятся здесь сразу после действия.</div>`;
   const groups = logVisibleGroups();
   if (!groups.length) return `<div class="empty">Ничего не найдено по «${esc(logQ)}».</div>`;
-  const given = history.filter(e=>e.event!=='cancel').length;
+  const given = history.filter(e=>e.event==='give').length;
   const cancel = history.filter(e=>e.event==='cancel').length;
-  let html = `<div class="lbl" style="margin:4px 0 10px">Записей: <b>${history.length}</b> · выдано: <b>${given}</b> · отменено: <b>${cancel}</b> · оператор: <b>${esc(operatorName())}</b></div>`;
+  const writtenOff = history.filter(e=>e.event==='writeoff').length;
+  let html = `<div class="lbl" style="margin:4px 0 10px">Записей: <b>${history.length}</b> · выдано: <b>${given}</b> · отменено: <b>${cancel}</b> · списано: <b>${writtenOff}</b> · оператор: <b>${esc(operatorName())}</b></div>`;
+  const show = f => logFilter==='all' || logFilter===f;
   let day = '';
   for (const g of groups){
-    const when = new Date(g.cancel ? g.cancel.created_at : g.give.created_at);
+    const when = new Date(g.cancel ? g.cancel.created_at : g.give ? g.give.created_at : g.events[0].created_at);
     const dk = new Intl.DateTimeFormat('ru-RU',{dateStyle:'full'}).format(when);
     if (dk !== day){ day = dk; html += `<div class="logday">${dk}</div>`; }
     const give = g.give, cancelEv = g.cancel;
-    if (logFilter !== 'cancel' && give){
+    if (show('give') && give){
       html += `<div class="logrow give">` +
         `<div class="lt">${fmt(give.created_at)}</div>` +
         `<div class="lm"><div class="name">${esc(give.person_name)}</div><div class="sub">${esc(give.gift_name)}</div></div>` +
         `<div class="lr"><span class="badge b-ok">Выдано</span><div class="sub">${esc(give.operator||'—')}</div>` +
         (cancelEv ? `<div class="sub link">↔ отменена</div>` : '') + `</div></div>`;
     }
-    if (logFilter !== 'give' && cancelEv){
+    if (show('cancel') && cancelEv){
       html += `<div class="logrow cancel sub">` +
         `<div class="lt">${fmt(cancelEv.created_at)}</div>` +
         `<div class="lm"><div class="name struck">${esc(cancelEv.person_name)}</div><div class="sub">${esc(cancelEv.gift_name)}</div></div>` +
         `<div class="lr"><span class="badge b-given">Отменено</span><div class="sub">отменил(а): ${esc(cancelEv.cancelled_by||'—')}</div>` +
         (give ? `<div class="sub">выдано: ${fmt(give.created_at)} · ${esc(give.operator||'—')}</div>` : '') + `</div></div>`;
+    }
+    if (show('writeoff') && !give && !cancelEv){
+      for (const ev of g.events){
+        if (ev.event === 'writeoff'){
+          html += `<div class="logrow" style="background:var(--warnbg);border-left-color:var(--warn)">` +
+            `<div class="lt">${fmt(ev.created_at)}</div>` +
+            `<div class="lm"><div class="name struck">${esc(ev.gift_name)}</div><div class="sub">${esc(ev.reason||'без причины')}</div></div>` +
+            `<div class="lr"><span class="badge" style="background:#f2e2c4;color:#8a5a12">Списано</span><div class="sub">${esc(ev.operator||'—')}</div></div></div>`;
+        } else if (ev.event === 'restore'){
+          html += `<div class="logrow sub" style="background:var(--okbg);border-left-color:var(--ok)">` +
+            `<div class="lt">${fmt(ev.created_at)}</div>` +
+            `<div class="lm"><div class="name">${esc(ev.gift_name)}</div><div class="sub">вернул(а) в наличие</div></div>` +
+            `<div class="lr"><span class="badge b-ok">Возвращён</span><div class="sub">${esc(ev.operator||'—')}</div></div></div>`;
+        }
+      }
     }
   }
   return html;
@@ -616,7 +685,7 @@ function renderLog(){
   $('#view').innerHTML =
     `<div class="search"><input id="lq" value="${esc(logQ)}" placeholder="Поиск по логу: человек, подарок, оператор…" autocomplete="off" enterkeyhint="search"></div>` +
     `<div class="btn-row" style="margin-top:8px">` +
-      [['all','Все'],['give','Только выдачи'],['cancel','Только отмены']].map(([f,label])=>
+      [['all','Все'],['give','Выдачи'],['cancel','Отмены'],['writeoff','Списания']].map(([f,label])=>
         `<button class="btn ghost chip ${logFilter===f?'on':''}" data-lf="${f}">${label}</button>`).join('') +
     `</div>` +
     `<div class="btn-row"><button class="btn ghost" id="logcsv">Скачать лог (CSV)</button></div>` +
@@ -1075,10 +1144,13 @@ function csvCell(v){
 }
 /* полный лог: отдельные записи событий с собственным временем */
 function exportLogCSV(){
-  const head = 'Действие;ФИО;Подарок;Когда;Кто выдал;Кто отменил\n';
+  const head = 'Действие;ФИО;Подарок;Когда;Кто выдал/списал;Кто отменил;Причина\n';
   const body = history.map(e=>{
-    const act = e.event === 'cancel' ? 'Отмена' : 'Выдача';
-    return [act, e.person_name, e.gift_name, e.created_at, e.operator||'', e.cancelled_by||'']
+    const act = e.event === 'cancel' ? 'Отмена'
+      : e.event === 'writeoff' ? 'Списание'
+      : e.event === 'restore' ? 'Возврат'
+      : 'Выдача';
+    return [act, e.person_name, e.gift_name, e.created_at, e.operator||'', e.cancelled_by||'', e.reason||'']
       .map(csvCell).join(';');
   }).join('\n');
   download('log-vydachi-i-otmen-'+Date.now()+'.csv', '\ufeff'+head+body, 'text/csv;charset=utf-8');
